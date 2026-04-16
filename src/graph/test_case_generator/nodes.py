@@ -1,0 +1,284 @@
+#node is nothing but the functions of your test case agent call.
+#wrap your code into functions.
+
+"""
+TestCase Generator - Node Functions
+Every node function takes TestCaseState as input and TestCaseState as output
+ITs like pass ball from one to other
+"""
+#System and path imports
+import sys
+from pathlib import Path
+import json
+import pandas as pd
+
+#Our core utilities
+from src.core import pick_requirement,get_logger,get_langchain_llm
+from .state import TestCaseState
+from src.prompts.testcase_prompts  import TESTCASE_SYSTEM_PROMPT
+
+#Lang chain imports
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import  StrOutputParser
+
+# Project paths - set paths for requirements, output.
+ROOT = Path(__file__).resolve().parents[3]
+REQ_DIR = ROOT / "data" / "requirements"
+OUT_DIR = ROOT / "outputs" / "testcase_generated"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+#Initialise Logger
+logger=get_logger('Test Case Agent-- Lang Graph Version')
+
+# Get LLM
+llm = get_langchain_llm()
+
+# Get Parser
+parser = StrOutputParser()
+
+prompt_template = ChatPromptTemplate.from_messages( [  ("system", TESTCASE_SYSTEM_PROMPT),
+    ("user", "Requirements: \n\n{requirement}")] )
+
+# Build Chain using LECL (Pipe operator)
+chain = prompt_template|llm|parser
+
+##Instead of main method write the core code as functions.
+#Each function takes State as input and returns state as output.
+#Say you take requirement from plate 1, form test case and send to plate2
+#Read error from llm output and send to plate 3
+
+
+def read_requirements(state: TestCaseState) -> TestCaseState:
+    # 1. Pick requirement file (from command line or auto-pick first)
+    logger.info(f" Initiating file read operation")
+    #file_arg="data/requirements/payment_checkout_new.txt"
+    file_arg = sys.argv[1] if len(sys.argv) > 1 else None
+    req_file = pick_requirement(file_arg, str(REQ_DIR))
+    requirement = req_file.read_text(encoding="utf-8")
+
+    logger.info(f"Processing: {req_file.name}")
+    print(requirement)
+    return {"requirements": requirement}
+
+def generate_tests(state: TestCaseState) -> TestCaseState:
+    """ # 2. Build messages for LLM - Not required with Langchain
+    # directly invoke the chain using system prompt and the requirements read from the text file"""
+    retry_count = state.get("retry_count", 0)
+
+    # Invoking the llm using langchain
+    try:
+
+        logger.info("Calling LLM via Langchain...")
+        response = chain.invoke({"requirement": state["requirements"]})
+        logger.info(f"Response type: {type(response)}, value: {response}")
+        testcases = response if isinstance(response, list) else json.loads(response)
+        logger.info(f"✅ Generated {len(testcases)} test cases")
+        return {"testcases": testcases,"errors":[],"retry_count":retry_count+1,"validation_status": "pending"}
+
+    except json.JSONDecodeError as e:
+        logger.error(f"Failed to parse JSON: {e}")
+        return {"testcases": [], "errors": [f"JSON parse error: {e}"],
+                "retry_count":retry_count+1,"validation_status": "fail"}
+    except Exception as e:
+        logger.error(f"LLM call failed: {e}")
+        return {"testcases": [], "errors": [f"LLM error: {e}"],
+                "retry_count":retry_count+1,"validation_status": "fail"}
+
+def save_output(state: TestCaseState) -> TestCaseState:
+    """Take the testcases from the state and write the raw output file"""
+    testcases = state["testcases"]
+    errors = state["errors"]
+    if not testcases:
+        logger.warning("No test cases to save")
+        return {}
+
+    print("Test cases retrieved from state ",testcases)
+    print("errors retrieved from state ", errors)
+    # Process the response text
+    # 4. Parse JSON response
+    raw_file = OUT_DIR / "raw_output_langgraph_Positive.txt"
+    raw_file.write_text(json.dumps(testcases, indent=2), encoding="utf-8")
+    logger.info(f"📝 Raw output saved: {raw_file.relative_to(ROOT)}")
+
+    # 5. Save as CSV
+    csv_file = OUT_DIR / "test_cases_langgraph_Positive.csv"
+    df = pd.DataFrame(testcases)
+    print("DAta frame",df)
+    df['steps'] = df['steps'].apply(lambda x: ' | '.join(x))
+    df.to_csv(csv_file, index=False)
+    logger.info(f"CSV saved to: {csv_file.relative_to(ROOT)}")
+    logger.info("TestCase Agent (LangGraph) completed")
+    return {}
+
+
+def validate_tests(state: TestCaseState) -> TestCaseState:
+    testcases = state["testcases"]
+    logger.info("Test cases retrieved from state ",testcases)
+
+    logger.info("Validating test cases")
+    if(len(testcases) < 2):
+        logger.warning("Not enough test cases generated",len(testcases))
+        return {"validation_status":"fail"}
+
+    logger.info("Validating test steps in test cases")
+    required_fields = ["id", "title", "steps", "expected", "priority"]
+    for tc in testcases:
+        if not isinstance(tc["steps"], list):
+            logger.warning(f"Test case steps must be a list: {tc['steps']}")
+            return {"validation_status":"fail"}
+
+        missing=[f for f in required_fields if f not in tc]
+        if missing:
+            logger.warning(f"Validation FAILED: Missing fields {missing}")
+            return {"validation_status": "fail"}
+
+    logger.info("✅ Validation PASSED")
+    return {"validation_status":"pass"}
+
+def retry_generate(state: TestCaseState) -> TestCaseState:
+    """Retry the generation process."""
+    retry_count = state.get("retry_count", 0) + 1
+    logger.warning(f"🔄 Retry attempt {retry_count}/3")
+
+    # Generate again (same logic as generate_tests)
+    try:
+        response = chain.invoke({"requirement": state["requirements"]})
+        testcases = json.loads(response)
+        logger.info(f"Regenerated {len(testcases)} test cases")
+
+        return {
+            "testcases": testcases,
+            "errors": [],
+            "retry_count": retry_count,
+            "validation_status": "pending"
+        }
+
+    except json.JSONDecodeError as e:
+        logger.error(f"Failed to parse JSON: {e}")
+        return {
+            "testcases": [],
+            "errors": [f"JSON parse error: {e}"],
+            "retry_count": retry_count,
+            "validation_status": "fail"
+        }
+    except Exception as e:
+        logger.error(f"LLM call failed: {e}")
+        return {
+            "testcases": [],
+            "errors": [f"LLM error: {e}"],
+            "retry_count": retry_count,
+            "validation_status": "fail"
+        }
+
+
+def route_after_validation(state: TestCaseState) -> str:
+    """Route the test cases after validation."""
+    testcases = state["testcases"]
+    validation_status = state["validation_status"]
+    retry_count = state.get("retry_count", 0)
+
+  # If passed validation → save
+    if validation_status == "pass":
+        logger.info("Validations Passed, routing to preview")
+        return "preview"
+    elif validation_status == "fail" and retry_count < 3:
+        logger.warning(f"⚠️ Routing to RETRY (attempt {retry_count + 1}/3)")
+        return "retry"
+    else:
+        logger.warning("Max retries reached")
+        return "preview"
+
+
+def show_preview(state: TestCaseState) -> TestCaseState:
+    """Show preview of the test cases."""
+    testcases = state.get("testcases",[])
+
+    print("\n" + "=" * 60)
+    print("📋 TEST CASES PREVIEW - AWAITING APPROVAL")
+    print("=" * 60)
+
+    for i, tc in enumerate(testcases, 1):
+        print(f"\n[{i}] {tc.get('id', 'N/A')}: {tc.get('title', 'N/A')}")
+        print(f"    Priority: {tc.get('priority', 'N/A')}")
+        print(f"    Steps: {len(tc.get('steps', []))} steps")
+        print(f"    Expected: {tc.get('expected', 'N/A')[:50]}...")
+
+    print("\n" + "=" * 60)
+    print(f"Total: {len(testcases)} test cases generated")
+    print("=" * 60 + "\n")
+
+    logger.info(f"Preview shown: {len(testcases)} test cases")
+    return {"human_approval": "pending"}
+
+
+#Private method
+def _show_full_details(state: TestCaseState):
+    """Show complete test case details."""
+    testcases = state.get("testcases", [])
+
+    print("\n" + "="*60)
+    print("📝 FULL TEST CASE DETAILS")
+    print("="*60)
+
+    for i, tc in enumerate(testcases, 1):
+        print(f"\n{'─'*60}")
+        print(f"Test Case #{i}")
+        print(f"{'─'*60}")
+        print(f"ID:       {tc.get('id', 'N/A')}")
+        print(f"Title:    {tc.get('title', 'N/A')}")
+        print(f"Priority: {tc.get('priority', 'N/A')}")
+        print(f"\nSteps:")
+        for j, step in enumerate(tc.get('steps', []), 1):
+            print(f"  {j}. {step}")
+        print(f"\nExpected Result:")
+        print(f"  {tc.get('expected', 'N/A')}")
+
+    print("\n" + "="*60 + "\n")
+
+def human_approval(state: TestCaseState) -> TestCaseState:
+
+    """Wait for human approval decision"""
+    print("🤔 What would you like to do?")
+    print("  1. APPROVE - Save test cases")
+    print("  2. REJECT - Regenerate test cases")
+    print("  3. VIEW - Show full details")
+
+    while True:
+        choice = input("Choose an option: (1/2/3)").strip()
+
+        if choice == "1":
+            logger.info("✅ Human approved the test cases")
+            return {"human_approval": "approved",
+                "human_feedback": "Approved by user"}
+
+        elif choice == "2":
+            feedback = input("Why reject? (optional): ").strip()
+            logger.info(f"❌ Rejected the test cases {feedback}")
+            return {"human_approval": "rejected",
+                "human_feedback":feedback or "No feedback provided"}
+        elif choice == "3":
+            _show_full_details(state)
+            continue
+        else:
+            print("❌ Invalid choice. Please enter 1, 2, or 3.")
+
+def route_after_human_approval(state: TestCaseState) -> str:
+    """Decision after human approval """
+    approval = state.get("human_approval", "N/A")
+    if approval == "approved":
+        logger.info("✅ Human approved - routing to SAVE")
+        return "save"
+    elif approval == "rejected":
+        logger.warning("❌ Human rejected - routing to RETRY")
+        return "retry"
+    else:
+        logger.warning("Unknown human approval decision, routing to save ")
+        return "save"
+
+
+
+
+
+
+
+

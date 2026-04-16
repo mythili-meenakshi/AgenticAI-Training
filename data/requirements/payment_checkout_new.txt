@@ -1,0 +1,12 @@
+Feature: Payment Checkout Process
+
+User Story:
+As a customer, I want to securely complete my purchase using my preferred payment method so that I can receive my ordered items.
+
+Acceptance Criteria:
+
+1. Payment Method Selection
+   - Given I'm on the checkout page
+   - When I view payment options
+   - Then I should see Credit Card, Debit Card, UPI, and Net Banking options
+
